@@ -1,5 +1,8 @@
 name: Publier la bibliothèque de secours
 on:
+  schedule:
+    - cron: "37 4 * * *"
+      timezone: "Europe/Paris"
   workflow_dispatch:
   push:
     branches: [main]
