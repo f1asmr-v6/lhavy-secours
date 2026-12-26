@@ -1,0 +1,124 @@
+name: Vérifier les publications de la bibliothèque
+on:
+  schedule:
+    - cron: "17 6 1,15 * *"
+      timezone: "Europe/Paris"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/suivi.yml"]
+
+permissions: {}
+concurrency:
+  group: suivi-publications
+  cancel-in-progress: false
+
+jobs:
+  bilan:
+    if: github.repository == 'f1asmr-v6/lhavy-secours' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Vérifier les résultats et mettre à jour le bilan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import base64
+          import json
+          import os
+          from datetime import datetime
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          repo = "f1asmr-v6/lhavy-secours"
+          source = f"https://github.com/{repo}/actions"
+          target = "contents/SUIVI.md"
+          marker = "<!-- Rapport généré par .github/workflows/suivi.yml -->"
+          paris = ZoneInfo("Europe/Paris")
+
+
+          def api(path, data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              req = Request(f"https://api.github.com/repos/{repo}/{path}", data=body,
+                            method="PUT" if body is not None else "GET", headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Content-Type": "application/json",
+                  "User-Agent": "lhavy-secours-publications",
+              })
+              with urlopen(req, timeout=20) as response:
+                  return json.load(response)
+
+
+          def instant(run):
+              return datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00")).astimezone(paris)
+
+
+          def link(run):
+              return f"[n° {int(run['run_number'])}]({source}/runs/{int(run['id'])})"
+
+
+          def report(runs):
+              good = [r for r in runs if r["conclusion"] == "success"]
+              failed = sum(r["conclusion"] in ("failure", "timed_out", "startup_failure") for r in runs)
+              lines = [marker, "# Suivi de la bibliothèque de secours", "",
+                       "[Consulter la bibliothèque](https://f1asmr-v6.github.io/lhavy-secours/) · "
+                       f"[Historique complet]({source}/workflows/publier.yml)", ""]
+              if good:
+                  last = max(good, key=instant)
+                  lines.append(f"Dernière publication réussie le **{instant(last):%d/%m/%Y à %H h %M}** "
+                               f"(heure de Paris), exécution {link(last)}.")
+              else:
+                  lines.append("Aucune publication réussie parmi les exécutions affichées.")
+              lines += ["", "## Bilan des dernières exécutions", "",
+                        "| Total | Réussites | Échecs | Autres résultats |",
+                        "| ---: | ---: | ---: | ---: |",
+                        f"| {len(runs)} | {len(good)} | {failed} | {len(runs)-len(good)-failed} |",
+                        "", "| Fin (heure de Paris) | Déclenchement | Résultat | Détail |",
+                        "| --- | --- | --- | --- |"]
+              events = {"schedule": "Planifié", "workflow_dispatch": "Manuel", "push": "Modification du projet"}
+              outcomes = {"success": "Réussite", "failure": "Échec", "cancelled": "Annulation",
+                          "timed_out": "Délai dépassé", "skipped": "Ignorée", "startup_failure": "Échec au démarrage"}
+              for r in sorted(runs, key=instant, reverse=True):
+                  reason = events.get(r["event"], "Autre")
+                  status = outcomes.get(r["conclusion"], "Autre")
+                  lines.append(f"| {instant(r):%d/%m/%Y %H:%M} | {reason} | {status} | {link(r)} |")
+              lines += ["", "Bilan recalculé le 1er et le 15 du mois à partir des 30 dernières exécutions "
+                        "terminées de la publication sur la branche principale.", ""]
+              return "\n".join(lines)
+
+
+          def main():
+              path = "actions/workflows/publier.yml/runs?branch=main&status=completed&per_page=30"
+              runs = api(path)["workflow_runs"]
+              if not runs:
+                  raise RuntimeError("Aucune exécution terminée, bilan existant préservé.")
+              data = report(runs).encode("utf-8")
+              change = {"branch": "main", "message": "Actualiser le bilan des publications de la bibliothèque",
+                        "content": base64.b64encode(data).decode("ascii")}
+              try:
+                  old = api(target + "?ref=main")
+              except HTTPError as error:
+                  if error.code != 404:
+                      raise
+              else:
+                  previous = base64.b64decode(old["content"])
+                  if not previous.startswith(marker.encode()):
+                      raise RuntimeError("Le fichier présent est géré manuellement. Écriture annulée.")
+                  if previous == data:
+                      print("Le bilan reflète déjà les dernières publications.")
+                      return
+                  change["sha"] = old["sha"]
+              response = api(target, change)
+              print("Bilan publié dans SUIVI.md", response["commit"]["sha"])
+
+
+          if __name__ == "__main__":
+              main()
+          PY
