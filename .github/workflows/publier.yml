@@ -1,0 +1,41 @@
+name: Publier la bibliothèque de secours
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["lecture.py", "lecture.css", ".github/workflows/publier.yml"]
+permissions: {}
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Construire et vérifier la version de lecture
+        run: python3 -I lecture.py
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+          retention-days: 1
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publier la copie vérifiée
+        id: deploy
+        uses: actions/deploy-pages@v4
