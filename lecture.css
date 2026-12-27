@@ -61,3 +61,18 @@ footer p { width: 100%; }
   td, th { padding: .35rem; font-size: .97rem; }
 }
 @media print { header, footer, .back, .skip { display: none; } body { background: white; color: black; } }
+
+.catalogue, .livres a { display: flex; align-items: baseline; justify-content: space-between;
+                        gap: 1rem; text-decoration: none; line-height: 1.4; }
+.catalogue { max-width: 24rem; background: var(--subtle); padding: .8rem 1rem;
+             border-left: .2rem solid var(--action); }
+.catalogue span { color: var(--accent); }
+.livres { padding: 0; margin: 0; list-style: none; }
+.livres li { border-top: 1px solid var(--line); }
+.livres a { padding: .8rem 0; }
+.livres small { flex: none; font-size: .85rem; }
+@media (max-width: 32rem) {
+  nav { gap: .85rem; }
+  .livres a { display: block; }
+  .livres small { display: block; margin-top: .2rem; }
+}

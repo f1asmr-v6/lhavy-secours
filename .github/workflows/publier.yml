@@ -6,24 +6,42 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["lecture.py", "lecture.css", ".github/workflows/publier.yml"]
+    paths: ["lecture.py", "lecture.css", "documents.py", "verifier.py", "test_documents.py", ".github/workflows/publier.yml"]
 permissions: {}
 concurrency:
   group: pages
   cancel-in-progress: false
+
 jobs:
   build:
     if: github.ref == 'refs/heads/main' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      inventory: ${{ steps.copy.outputs.inventory }}
+      changed: ${{ steps.copy.outputs.cache_changed }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Construire et vérifier la version de lecture
-        run: python3 -I lecture.py
+      - name: Tester la synchronisation
+        run: python3 -I test_documents.py
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: .cache-pdf
+          key: pdf-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: pdf-v1-
+      - name: Construire et vérifier les textes et les PDF
+        id: copy
+        run: python3 -I -u lecture.py
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.copy.outputs.cache_changed == 'true'
+        with:
+          path: .cache-pdf
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
@@ -42,3 +60,22 @@ jobs:
       - name: Publier la copie vérifiée
         id: deploy
         uses: actions/deploy-pages@v4
+  controle:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Vérifier les PDF en ligne sur GitHub Pages
+        env:
+          INVENTORY: ${{ needs.build.outputs.inventory }}
+          FULL: ${{ github.event_name != 'schedule' || needs.build.outputs.changed == 'true' }}
+        run: |
+          set -o pipefail
+          args=()
+          if [ "$FULL" = true ]; then args+=(--complet); fi
+          python3 -I -u verifier.py "$INVENTORY" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

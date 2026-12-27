@@ -1,6 +1,8 @@
 """Copie statique de lecture. Aucune connexion WordPress et aucun secret requis."""
-from collections import Counter
-from datetime import datetime, timezone
+import os
+import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from html import escape
 from html.parser import HTMLParser
 import json
@@ -10,10 +12,12 @@ import time
 from urllib.parse import urljoin, urlsplit, unquote, parse_qs
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-SITE = "https://lhavy.com"
+# Le lancement en mode isolé (-I) écarte le répertoire du script.
+sys.path.append(str(Path(__file__).resolve().parent))
+from documents import Documents, HOSTS, MAX_SITE, ORIGIN as SITE, USER_AGENT, digest, media_library
+
 OUT = Path("_site")
 MONTHS = "janvier février mars avril mai juin juillet août septembre octobre novembre décembre".split()
-HOSTS = {"lhavy.com", "www.lhavy.com"}
 
 
 def date_fr(value):
@@ -32,7 +36,7 @@ client = build_opener(NoRedirect())
 def read(path, limit=10_000_000):
     if not path.startswith("/") or path.startswith("//") or "\\" in path:
         raise ValueError("Chemin inattendu")
-    req = Request(SITE + path, headers={"User-Agent": "Lhavy-Lecture/1.0 (+https://lhavy.com/)"})
+    req = Request(SITE + path, headers={"User-Agent": USER_AGENT})
     with client.open(req, timeout=25) as response:
         data = response.read(limit + 1)
         if response.status != 200 or len(data) > limit:
@@ -120,9 +124,10 @@ class Reader(HTMLParser):
     allowed = set("p div strong em b i u br hr s sub sup blockquote pre code ul ol li h1 h2 h3 h4 h5 h6 figure figcaption table tbody thead tfoot tr th td caption a span mark small cite q dl dt dd details summary".split())
     ignore = set("script style iframe form button object embed noscript template textarea select svg audio video".split())
 
-    def __init__(self, row, mapping, ids, images):
+    def __init__(self, row, mapping, ids, images, documents):
         super().__init__()
         self.row, self.mapping, self.ids, self.images = row, mapping, ids, images
+        self.documents = documents
         self.out = []
         self.skip = None
         self.stack = []
@@ -130,11 +135,15 @@ class Reader(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if self.skip:
             return
+        a = {k: v or "" for k, v in attrs}
         if tag in self.ignore:
+            if tag in ("object", "embed", "iframe"):
+                ref = self.documents.link(a.get("data" if tag == "object" else "src"), self.row["link"])
+                if ref:
+                    self.out.append(f'<a href="{escape(ref)}">Ouvrir le PDF</a>')
             if tag != "embed":
                 self.skip = tag
             return
-        a = {k: v or "" for k, v in attrs}
         if tag == "img":
             alt = escape(a.get("alt", ""))
             src = a.get("src", "")
@@ -154,7 +163,10 @@ class Reader(HTMLParser):
                 if re.fullmatch("[1-9][0-9]?", a.get(k, "")):
                     props += f' {k}="{a[k]}"'
         if tag == "a":
-            ref, online = internal(a.get("href"), self.row["link"], self.mapping, self.ids)
+            ref = self.documents.link(a.get("href"), self.row["link"])
+            online = False
+            if not ref:
+                ref, online = internal(a.get("href"), self.row["link"], self.mapping, self.ids)
             if ref:
                 props += f' href="{escape(ref)}"'
                 if online:
@@ -240,13 +252,13 @@ def layout(heading, content, stamp, original, kind="Lecture de secours"):
 <body id="haut">
 <a class="skip" href="#lecture">Aller au texte</a>
 <header><a class="brand" href="index.html">Lhavy<span>.</span></a>
-<nav aria-label="Sommaire"><a href="index.html#pages">Pages</a><a href="index.html#articles">Articles</a></nav></header>
+<nav aria-label="Sommaire"><a href="index.html#pages">Pages</a><a href="index.html#articles">Articles</a><a href="pdf.html">PDF</a></nav></header>
 <main id="lecture">
 <div class="kicker">{kind}</div>
 <h1>{heading}</h1>{content}
 </main>
 <footer><a href="#haut">Retour en haut ↑</a><a href="{escape(original)}" rel="noreferrer">Version originale ↗</a>
-<p>Édition de secours mise à jour le {stamp}. Les liens ↗ et les PDF nécessitent l’accès aux sites sources.</p></footer>
+<p>Copie du {stamp}. Les PDF de Lhavy sont disponibles ici. Les liens ↗ ouvrent d’autres sites.</p></footer>
 </body></html>"""
 
 
@@ -269,20 +281,27 @@ def main():
     ids = {str(r["id"]): r["file"] for r in rows}
     pages.sort(key=lambda r: (r != home, r != blog, r["id"]))
     posts.sort(key=lambda r: r["date"], reverse=True)
-    stamp = date_fr(datetime.now(timezone.utc).isoformat())
+    stamp = date_fr(datetime.now(ZoneInfo("Europe/Paris")).isoformat())
     OUT.mkdir(exist_ok=True)
+    if any(OUT.iterdir()):
+        raise RuntimeError("La publication doit démarrer dans un dossier _site vide.")
+    rows = pages + posts
+    documents = Documents(rows, media_library(read))
+    changed = documents.copy(client, OUT, Path(".cache-pdf"))
+    write("pdf.html", layout("Les PDF", documents.catalogue(rows, title), stamp, SITE + "/"))
     images = save_images(rows)
     write("lecture.css", Path("lecture.css").read_text(encoding="utf-8"))
     tiles = "".join(f'<li><a href="{r["file"]}">{title(r)}<span>→</span></a></li>' for r in pages)
     links = "".join(f'<li><a href="{r["file"]}"><time>{date_fr(r["date"])}</time>{title(r)}</a></li>' for r in posts)
     listing = f'<ol class="posts">{links}</ol>'
-    front = f"""<p class="intro">Retrouve ici les textes publics de Lhavy.com, même si le site principal est indisponible.</p>
+    front = f"""<p class="intro">Retrouve ici les textes et les PDF publics de Lhavy.com, même si le site principal est indisponible.</p>
 <p class="stamp">Copie du {stamp} · Lecture seule</p>
+<a class="catalogue" href="pdf.html">Consulter les {len(documents.records)} PDF <span aria-hidden="true">→</span></a>
 <h2 id="pages">Les pages <small>{len(pages)}</small></h2><ul class="pages">{tiles}</ul>
 <h2 id="articles">Tous les articles <small>{len(posts)}</small></h2>{listing}"""
     write("index.html", layout("Bibliothèque de secours", front, stamp, SITE + "/"))
     for r in rows:
-        body = Reader(r, mapping, ids, images).render()
+        body = Reader(r, mapping, ids, images, documents).render()
         kind = "Page · Lecture seule"
         if r is blog:
             body += listing
@@ -293,16 +312,41 @@ def main():
         content = f'<article>{body}</article><p class="back"><a href="index.html">← Retour à la bibliothèque</a></p>'
         write(r["file"], layout(title(r), content, stamp, r["link"], kind))
     files = list(OUT.glob("*.html"))
-    assert len(files) == len(rows) + 1
+    if len(files) != len(rows) + 2:
+        raise RuntimeError("Nombre de pages HTML incorrect.")
+    listed = set()
     for path in files:
         doc = path.read_text(encoding="utf-8")
         if re.search(r"<(?:script|form|iframe|input|object|embed)\b", doc, re.I):
             raise RuntimeError("Contenu actif interdit")
         for ref in re.findall(r'(?:href|src)="([^"]+)"', doc):
             u = urlsplit(ref)
+            if u.hostname in HOSTS and unquote(u.path).lower().endswith(".pdf"):
+                raise RuntimeError(f"Lien PDF dépendant du site principal dans {path.name}.")
+            if path.name == "pdf.html" and u.path.startswith("pdf/"):
+                listed.add(u.path)
             if not u.scheme and u.path and not (OUT / u.path).is_file():
                 raise RuntimeError("Référence interne invalide")
-    print(f"Copie complète de {len(pages)} pages et {len(posts)} articles.")
+    if listed != set(documents.names.values()):
+        raise RuntimeError("Catalogue PDF incomplet.")
+    for data in documents.records.values():
+        if digest(OUT / data["url"]) != data["sha256"]:
+            raise RuntimeError("La copie d'un PDF diffère du document contrôlé.")
+    size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file())
+    if size >= MAX_SITE:
+        raise RuntimeError("Capacité de GitHub Pages dépassée. Publication interrompue.")
+    if size > 900_000_000:
+        print("::warning::Plus de 90 % de la capacité de GitHub Pages est utilisée.")
+    summary = (f"Copie complète de {len(pages)} pages, {len(posts)} articles et {len(listed)} PDF. "
+               f"Taille du site : {size:,} octets.".replace(",", " "))
+    print(summary)
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+            print(f"cache_changed={str(changed).lower()}", file=out)
+            print("inventory=" + digest(OUT / "pdf-inventaire.json"), file=out)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+            print(summary, file=out)
 
 
 if __name__ == "__main__":
